@@ -1,0 +1,150 @@
+theory StatelessPseudonymRotation
+begin
+builtins: diffie-hellman, symmetric-encryption
+functions: mac/2, kdf/2, tn/1
+
+restriction OnlyOnce:
+  "All x #i #j. OnlyOnce(x)@i & OnlyOnce(x)@j ==> #i = #j"
+
+rule Setup_Server:
+  [ Fr(~mk) ] --[ OnlyOnce('server'), MKCreated(~mk) ]-> [ !MK(~mk) ]
+
+rule Register_Device:
+  [ !MK(mk), Fr(~t0) ]
+  --[ OnlyOnce(<'dev', $D>), Issued(~t0, $D) ]->
+  [ !DevKey($D, kdf(mk, $D)), !DevTicket($D, ~t0, '0'), !Ticket(~t0, $D, '0'), Out(~t0) ]
+
+rule Reveal_Device:
+  [ !DevKey(D, kd) ] --[ RevDev(D) ]-> [ Out(kd) ]
+
+rule Reveal_MK:
+  [ !MK(mk) ] --[ OnlyOnce('revmk'), RevMK() ]-> [ Out(mk), !MKLeaked() ]
+
+rule Forge_Ticket:
+  [ !MKLeaked(), In(<t, id, g>) ] --[ Forged(t, id) ]-> [ !Ticket(t, id, g) ]
+
+rule S2_Cookie_g0:
+  [ !MK(mk), !Ticket(T, id, '0'), In(T) ] --[ TicketUse(T, id), CookieMade(id, T) ]-> [ Out(mac(mk, <T, 'win'>)) ]
+
+rule S4_Accept_g0:
+  let Ns = mac(mk, <T, 'win'>)
+      kd = kdf(mk, id)
+      gy = 'g'^~y
+      sk = kdf(gx^~y, <Ns, nd>)
+      T2 = tn(sk)
+      c  = senc(T2, sk)
+  in
+  [ !MK(mk), !Ticket(T, id, '0'), In(<T, nd, gx, mac(kd, <Ns, nd, gx, T>)>), Fr(~y) ]
+  --[ ServerAcc(id, sk, nd), TicketUse(T, id), Eph(~y), Issued(T2, id), TagMade(id, <Ns, nd, gy, c, T>) ]->
+  [ !Ticket(T2, id, '1'), Out(<gy, c, mac(kd, <Ns, nd, gy, c, T>)>) ]
+
+rule S2_Cookie_g1:
+  [ !MK(mk), !Ticket(T, id, '1'), In(T) ] --[ TicketUse(T, id), CookieMade(id, T) ]-> [ Out(mac(mk, <T, 'win'>)) ]
+
+rule S4_Accept_g1:
+  let Ns = mac(mk, <T, 'win'>)
+      kd = kdf(mk, id)
+      gy = 'g'^~y
+      sk = kdf(gx^~y, <Ns, nd>)
+      T2 = tn(sk)
+      c  = senc(T2, sk)
+  in
+  [ !MK(mk), !Ticket(T, id, '1'), In(<T, nd, gx, mac(kd, <Ns, nd, gx, T>)>), Fr(~y) ]
+  --[ ServerAcc(id, sk, nd), TicketUse(T, id), Eph(~y), Issued(T2, id), TagMade(id, <Ns, nd, gy, c, T>) ]->
+  [ Out(<gy, c, mac(kd, <Ns, nd, gy, c, T>)>) ]
+
+rule D1_Hello_g0:
+  [ !DevTicket(D, T, '0') ] --> [ Out(T) ]
+
+rule D3_Respond_g0:
+  let gx = 'g'^~x in
+  [ !DevKey(D, kd), !DevTicket(D, T, '0'), In(Ns), Fr(~nd), Fr(~x) ]
+  --[ DevStart(D, ~nd), Eph(~x), TagMade(D, <Ns, ~nd, gx, T>) ]->
+  [ DevRun0(D, kd, T, Ns, ~nd, ~x),
+    Out(<T, ~nd, gx, mac(kd, <Ns, ~nd, gx, T>)>) ]
+
+rule D4_Finish_g0:
+  let sk = kdf(gy^~x, <Ns, ~nd>)
+      T2 = tn(sk)
+      c  = senc(T2, sk)
+  in
+  [ DevRun0(D, kd, T, Ns, ~nd, ~x),
+    In(<gy, c, mac(kd, <Ns, ~nd, gy, c, T>)>) ]
+  --[ DevAcc(D, sk, ~nd), Gen('0', D), Rotated(D, T, T2) ]->
+  [ !DevTicket(D, T2, '1') ]
+
+rule D1_Hello_g1:
+  [ !DevTicket(D, T, '1') ] --> [ Out(T) ]
+
+rule D3_Respond_g1:
+  let gx = 'g'^~x in
+  [ !DevKey(D, kd), !DevTicket(D, T, '1'), In(Ns), Fr(~nd), Fr(~x) ]
+  --[ DevStart(D, ~nd), Eph(~x), TagMade(D, <Ns, ~nd, gx, T>) ]->
+  [ DevRun1(D, kd, T, Ns, ~nd, ~x),
+    Out(<T, ~nd, gx, mac(kd, <Ns, ~nd, gx, T>)>) ]
+
+rule D4_Finish_g1:
+  let sk = kdf(gy^~x, <Ns, ~nd>)
+      T2 = tn(sk)
+      c  = senc(T2, sk)
+  in
+  [ DevRun1(D, kd, T, Ns, ~nd, ~x),
+    In(<gy, c, mac(kd, <Ns, ~nd, gy, c, T>)>) ]
+  --[ DevAcc(D, sk, ~nd), Gen('1', D) ]->
+  [ ]
+
+lemma mk_secret [reuse, heuristic=s]:
+  "All mk #s #i. MKCreated(mk)@s & K(mk)@i ==> (Ex #r. RevMK()@r)"
+lemma kd_secret [reuse, heuristic=s]:
+  "All id mk #s #i. MKCreated(mk)@s & K(kdf(mk, id))@i
+     ==> (Ex #r. RevMK()@r) | (Ex #r. RevDev(id)@r)"
+lemma cookie_auth [reuse, heuristic=s]:
+  "All mk t #s #i. MKCreated(mk)@s & K(mac(mk, <t, 'win'>))@i
+     ==> (Ex #r. RevMK()@r) | (Ex id #j. CookieMade(id, t)@j & j < i)"
+lemma tag_auth [reuse, heuristic=s]:
+  "All mk id m #s #i. MKCreated(mk)@s & K(mac(kdf(mk, id), m))@i
+     ==> (Ex #r. RevMK()@r) | (Ex #r. RevDev(id)@r) | (Ex #j. TagMade(id, m)@j & j < i)"
+lemma eph_secret [reuse, heuristic=s]:
+  "All e #s #i. Eph(e)@s & K(e)@i ==> F"
+
+lemma executable [heuristic=o]:
+  exists-trace
+  "Ex D sk nd #i #j. ServerAcc(D, sk, nd)@i & DevAcc(D, sk, nd)@j & #i < #j
+     & not (Ex #r. RevDev(D)@r) & not (Ex #r. RevMK()@r)"
+
+lemma rotation_chain [heuristic=o]:
+  exists-trace
+  "Ex D #i #j #k. Gen('0', D)@i & Gen('1', D)@j & Gen('1', D)@k & #i < #j & #j < #k
+     & not (Ex #r. RevDev(D)@r) & not (Ex #r. RevMK()@r)"
+
+lemma forward_secrecy [heuristic=o]:
+  "All D sk nd #i #j.
+     DevAcc(D, sk, nd)@i & K(sk)@j
+     ==> (Ex #r. RevDev(D)@r & r < i) | (Ex #r. RevMK()@r & r < i)"
+
+lemma device_auth [heuristic=o]:
+  "All D sk nd #i.
+     DevAcc(D, sk, nd)@i
+     ==> (Ex #j. ServerAcc(D, sk, nd)@j & j < i)
+       | (Ex #r. RevDev(D)@r & r < i) | (Ex #r. RevMK()@r & r < i)"
+
+lemma server_agreement [heuristic=o]:
+  "All D sk nd #i.
+     ServerAcc(D, sk, nd)@i
+     ==> (Ex #j. DevStart(D, nd)@j & j < i)
+       | (Ex #r. RevDev(D)@r & r < i) | (Ex #r. RevMK()@r & r < i)"
+
+lemma server_injective_agreement [heuristic=o]:
+  "All D sk1 sk2 nd #i #k.
+     ServerAcc(D, sk1, nd)@i & ServerAcc(D, sk2, nd)@k
+     ==> (#i = #k)
+       | (Ex #r. RevDev(D)@r & r < i) | (Ex #r. RevDev(D)@r & r < k)
+       | (Ex #r. RevMK()@r & r < i) | (Ex #r. RevMK()@r & r < k)"
+
+lemma replay_witness [heuristic=o]:
+  exists-trace
+  "Ex D sk1 sk2 nd #i #k.
+     ServerAcc(D, sk1, nd)@i & ServerAcc(D, sk2, nd)@k & #i < #k
+     & not (sk1 = sk2)
+     & not (Ex #r. RevDev(D)@r) & not (Ex #r. RevMK()@r)"
+end
